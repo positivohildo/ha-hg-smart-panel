@@ -387,6 +387,220 @@ def airfryer_restore():
         pass
 
 
+# ---------------------------------------------------------------------------
+# Temporizador da Válvula da Caixa d'Água (roda no gateway para segurança)
+# ---------------------------------------------------------------------------
+VALVE_ENTITY = "switch.0xa4c1387e5fd3c47a_l3"
+VALVE_MAX_MIN = 120
+VALVE_STATE_FILE = os.path.join(DATA_DIR, "valve_state.json")
+_VALVE_LOCK = threading.Lock()
+_VALVE = {
+    "end": 0.0,
+    "started_at": 0.0,
+    "total": 0,
+    "last_duration": 0,
+    "switch_on": False,
+    "cmd_at": 0.0,
+    "timer": None,
+}
+
+
+def _valve_save():
+    try:
+        with open(VALVE_STATE_FILE, "w") as f:
+            json.dump({
+                "end": _VALVE["end"],
+                "started_at": _VALVE["started_at"],
+                "total": _VALVE["total"],
+                "last_duration": _VALVE["last_duration"],
+            }, f)
+    except Exception as e:
+        print(f"[!] Falha ao salvar estado da válvula: {e}")
+
+
+def _valve_finish():
+    with _VALVE_LOCK:
+        if _VALVE["end"] <= 0:
+            return
+        now = time.time()
+        dur = int(now - _VALVE["started_at"]) if _VALVE["started_at"] > 0 else int(_VALVE["total"])
+        _VALVE["last_duration"] = max(1, dur)
+        _VALVE["end"] = 0.0
+        _VALVE["started_at"] = 0.0
+        _VALVE["switch_on"] = False
+        _VALVE["cmd_at"] = now
+        _VALVE["timer"] = None
+        _valve_save()
+    print(f"[*] Tempo da válvula caixa d'água terminou ({dur}s): fechando válvula")
+    try:
+        ha_call_service("switch", "turn_off", {"entity_id": VALVE_ENTITY})
+    except Exception as e:
+        print(f"[!] ERRO ao desligar válvula: {e} (nova tentativa em 3s)")
+        time.sleep(3)
+        try:
+            ha_call_service("switch", "turn_off", {"entity_id": VALVE_ENTITY})
+        except Exception as e2:
+            print(f"[!] ERRO ao desligar válvula (2a tentativa): {e2}")
+
+
+def _valve_schedule(seconds):
+    t = threading.Timer(max(0.1, seconds), _valve_finish)
+    t.daemon = True
+    _VALVE["timer"] = t
+    t.start()
+
+
+def valve_start(minutes):
+    minutes = int(minutes)
+    if minutes < 1 or minutes > VALVE_MAX_MIN:
+        raise ValueError(f"minutos deve estar entre 1 e {VALVE_MAX_MIN}")
+    ha_call_service("switch", "turn_on", {"entity_id": VALVE_ENTITY})
+    now = time.time()
+    with _VALVE_LOCK:
+        if _VALVE["timer"]:
+            _VALVE["timer"].cancel()
+        if not _VALVE["switch_on"] or _VALVE["started_at"] <= 0:
+            _VALVE["started_at"] = now
+        _VALVE["switch_on"] = True
+        _VALVE["cmd_at"] = now
+        _VALVE["total"] = minutes * 60
+        _VALVE["end"] = now + minutes * 60
+        _valve_save()
+        _valve_schedule(minutes * 60)
+
+
+def valve_add(minutes):
+    now = time.time()
+    with _VALVE_LOCK:
+        if _VALVE["end"] <= 0:
+            raise ValueError("válvula não está com timer ativo")
+        new_end = _VALVE["end"] + int(minutes) * 60
+        if new_end - now > VALVE_MAX_MIN * 60:
+            raise ValueError(f"máximo de {VALVE_MAX_MIN} min")
+        if new_end <= now + 5:
+            new_end = now + 60
+        _VALVE["end"] = new_end
+        _VALVE["total"] = max(60, _VALVE["total"] + int(minutes) * 60)
+        if _VALVE["timer"]:
+            _VALVE["timer"].cancel()
+        _valve_save()
+        _valve_schedule(new_end - now)
+
+
+def valve_stop():
+    now = time.time()
+    with _VALVE_LOCK:
+        if _VALVE["timer"]:
+            _VALVE["timer"].cancel()
+        _VALVE["timer"] = None
+        if _VALVE["started_at"] > 0:
+            _VALVE["last_duration"] = max(1, int(now - _VALVE["started_at"]))
+        _VALVE["end"] = 0.0
+        _VALVE["started_at"] = 0.0
+        _VALVE["switch_on"] = False
+        _VALVE["cmd_at"] = now
+        _valve_save()
+    ha_call_service("switch", "turn_off", {"entity_id": VALVE_ENTITY})
+
+
+def _valve_sync_from_ha_item(item):
+    is_on = (item.get("state") == "on")
+    ha_changed_ts = 0.0
+    lc = item.get("last_changed")
+    if lc:
+        try:
+            ha_changed_ts = datetime.fromisoformat(lc.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            pass
+    now = time.time()
+    with _VALVE_LOCK:
+        if now - _VALVE.get("cmd_at", 0) < 4.0:
+            return
+        if is_on:
+            if not _VALVE["switch_on"]:
+                _VALVE["switch_on"] = True
+                _VALVE["started_at"] = ha_changed_ts if ha_changed_ts > 0 else now
+                _valve_save()
+        else:
+            if _VALVE["switch_on"] or _VALVE["end"] > 0:
+                if _VALVE["started_at"] > 0:
+                    _VALVE["last_duration"] = max(1, int(now - _VALVE["started_at"]))
+                _VALVE["switch_on"] = False
+                _VALVE["started_at"] = 0.0
+                if _VALVE["end"] > 0:
+                    if _VALVE["timer"]:
+                        _VALVE["timer"].cancel()
+                    _VALVE["timer"] = None
+                    _VALVE["end"] = 0.0
+                _valve_save()
+
+
+def valve_status():
+    now = time.time()
+    with _VALVE_LOCK:
+        rem = int(round(_VALVE["end"] - now)) if _VALVE["end"] > 0 else 0
+        active = rem > 0
+        sw_on = bool(_VALVE["switch_on"] or active)
+        elapsed = int(now - _VALVE["started_at"]) if (sw_on and _VALVE["started_at"] > 0) else 0
+        return {
+            "active": active,
+            "switch_on": sw_on,
+            "remaining_seconds": max(0, rem),
+            "elapsed_seconds": max(0, elapsed),
+            "total_seconds": _VALVE["total"],
+            "last_duration_seconds": _VALVE.get("last_duration", 0),
+            "max_minutes": VALVE_MAX_MIN,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Consumo Diário e Gráfico por Hora — Tomada Cozinha 16A
+# ---------------------------------------------------------------------------
+_KITCHEN_PLUG_CACHE = {"ts": 0.0, "data": {"daily_kwh": 0.0, "hourly": [0.0] * 24}}
+
+
+def get_tomada_cozinha_daily():
+    now = time.time()
+    if now - _KITCHEN_PLUG_CACHE["ts"] < 60.0:
+        return _KITCHEN_PLUG_CACHE["data"]
+    if not HA_TOKEN or HA_TOKEN.startswith("INSIRA_"):
+        return _KITCHEN_PLUG_CACHE["data"]
+    try:
+        local_now = datetime.now().astimezone()
+        midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_iso = urllib.parse.quote(midnight.isoformat())
+        url = f"{HA_URL}/api/history/period/{start_iso}?filter_entity_id=sensor.smart_plug_16a_energia_total&minimal_response&no_attributes"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {HA_TOKEN}"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            hist = json.loads(resp.read().decode("utf-8"))
+        pts = hist[0] if hist and isinstance(hist[0], list) else []
+        hourly = [0.0] * 24
+        daily_kwh = 0.0
+        vals = []
+        for p in pts:
+            try:
+                v = float(p.get("state", ""))
+                ts_str = p.get("last_changed") or p.get("last_updated") or ""
+                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00")).astimezone(local_now.tzinfo)
+                vals.append((dt.hour, v))
+            except Exception:
+                continue
+        if len(vals) >= 2:
+            daily_kwh = max(0.0, vals[-1][1] - vals[0][1])
+            for i in range(1, len(vals)):
+                h = vals[i][0]
+                delta = max(0.0, vals[i][1] - vals[i - 1][1])
+                if 0 <= h < 24 and delta < 10.0:
+                    hourly[h] = round(hourly[h] + delta, 4)
+        res = {"daily_kwh": round(daily_kwh, 3), "hourly": hourly}
+        _KITCHEN_PLUG_CACHE["ts"] = now
+        _KITCHEN_PLUG_CACHE["data"] = res
+        return res
+    except Exception as e:
+        print(f"[!] Falha ao buscar histórico Tomada Cozinha: {e}")
+        return _KITCHEN_PLUG_CACHE["data"]
+
+
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
@@ -520,6 +734,27 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 self.send_json(502, {"error": "HA_Error", "details": str(e)})
             return
 
+        if path.startswith("/api/panel/valve/"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                action = path.rsplit("/", 1)[1]
+                if action == "start":
+                    valve_start(body.get("minutes", 0))
+                elif action == "add":
+                    valve_add(body.get("minutes", 0))
+                elif action == "stop":
+                    valve_stop()
+                else:
+                    self.send_json(404, {"error": "Not Found"})
+                    return
+                self.send_json(200, valve_status())
+            except ValueError as e:
+                self.send_json(400, {"error": "BadRequest", "details": str(e)})
+            except Exception as e:
+                self.send_json(502, {"error": "HA_Error", "details": str(e)})
+            return
+
         if path == "/api/panel/toggle":
             self.handle_toggle()
             return
@@ -568,6 +803,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 eid = item.get("entity_id")
                 if eid == AIRFRYER_ENTITY:
                     _af_sync_from_ha_item(item)
+                if eid == VALVE_ENTITY:
+                    _valve_sync_from_ha_item(item)
                 if eid in WHITELIST:
                     attrs = item.get("attributes", {})
                     m = meta.get(eid, {})
@@ -586,7 +823,12 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                         "hvac_modes": attrs.get("hvac_modes"),
                         "hvac_action": attrs.get("hvac_action")
                     })
-            self.send_json(200, {"entities": filtered, "airfryer": airfryer_status()})
+            self.send_json(200, {
+                "entities": filtered,
+                "airfryer": airfryer_status(),
+                "valve": valve_status(),
+                "tomada_cozinha": get_tomada_cozinha_daily()
+            })
         except Exception as e:
             self.send_json(502, {"error": "HA_Error", "details": str(e)})
 
@@ -697,9 +939,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self.send_json(502, {"error": "HA_Error", "details": str(e)})
 
     def handle_camera_snapshot(self, entity_id, is_thumb=False):
-        if not entity_id or entity_id not in WHITELIST:
+        if not entity_id or not entity_id.startswith("camera."):
             self.send_json(403, {"error": "Forbidden", "message": "Câmera não autorizada"})
             return
+        WHITELIST.add(entity_id)
 
         cache_key = entity_id + (":thumb" if is_thumb else ":main")
         now = time.time()
@@ -786,8 +1029,26 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         except Exception as e:
             self.send_json(502, {"error": "Tablet_Unreachable", "details": str(e)})
 
+def valve_restore():
+    try:
+        with open(VALVE_STATE_FILE) as f:
+            st = json.load(f)
+        _VALVE["last_duration"] = int(st.get("last_duration", 0))
+        end = float(st.get("end", 0))
+        if end > 0:
+            _VALVE["end"] = end
+            _VALVE["started_at"] = float(st.get("started_at", time.time()))
+            _VALVE["total"] = int(st.get("total", 0))
+            _VALVE["switch_on"] = True
+            _valve_schedule(end - time.time())
+            print(f"[*] Timer da válvula restaurado ({int(end - time.time())}s restantes)")
+    except Exception:
+        pass
+
+
 def run_gateway():
     airfryer_restore()
+    valve_restore()
     host = CONFIG.get("gateway_host", "0.0.0.0")
     port = CONFIG.get("gateway_port", 8090)
     server = ThreadedHTTPServer((host, port), GatewayRequestHandler)

@@ -27,7 +27,24 @@
     "switch.0xa4c1388ea7faa7c0_l1",
     "light.modulo_corredor_l3",
     "light.modulo_lago_l4",
-    "light.modulo_led_fundos_l1"
+    "light.modulo_led_fundos_l1",
+    "light.led_armario_cozinha_l1",
+    "light.led_armario_cozinha_l2",
+    "lock.porta_principal",
+    "lock.porta_principal_facial",
+    "switch.0xa4c1387e5fd3c47a_l3",
+    "switch.smart_plug_16a_socket_1",
+    "sensor.smart_plug_16a_potencia",
+    "sensor.smart_plug_16a_energia_total",
+    "sensor.0xa4c13819ae50e10a_power_ab",
+    "sensor.celesc_importacao_mensal",
+    "sensor.celesc_exportacao_mensal",
+    "sensor.djk3k00d241400m3_potencia_instantanea",
+    "sensor.djk3k00d241400m3_geracao_hoje",
+    "sensor.djk3k00d241400m3_geracao_no_mes",
+    "camera.ds_7216hghi_k1_cvbs1620220509ccwrj72747326wcvu_2401",
+    "camera.vigi_c420i_minorstream",
+    "camera.cam_vivotek_profile4"
   ],
   "cache_snapshot_seconds": 2
 }
