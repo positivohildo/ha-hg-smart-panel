@@ -36,6 +36,8 @@
     "switch.smart_plug_16a_socket_1",
     "sensor.smart_plug_16a_potencia",
     "sensor.smart_plug_16a_energia_total",
+    "sensor.tomada_16a_power",
+    "sensor.tomada_16a_electricity",
     "sensor.0xa4c13819ae50e10a_power_ab",
     "sensor.celesc_importacao_mensal",
     "sensor.celesc_exportacao_mensal",
